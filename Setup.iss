@@ -22,6 +22,7 @@ UninstallDisplayIcon={app}\WebImmortalGuards-PC.exe
 Source: "{#PayloadDir}\WebImmortalGuards-PC.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "DOTNET-*.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "UPSTREAM-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\Web Immortal Guards PC"; Filename: "{app}\WebImmortalGuards-PC.exe"

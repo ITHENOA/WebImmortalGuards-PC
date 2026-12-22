@@ -2,6 +2,8 @@
 
 Unofficial Windows rewrite inspired by [Web Immortal Guards](https://github.com/mahdisml/WebImmortalGuards). This is an experimental release.
 
+The PC icon adapts the original Android launcher artwork by Mahdi Safarmohammadloo. See [the upstream notice](UPSTREAM-NOTICE.txt) for the artwork source and original MIT license.
+
 ## Install and use
 
 Run the Windows x64 setup from Releases. It installs for your Windows user and adds a Start menu shortcut and an uninstall entry. Close any running portable copy before starting the installed app so it can use port 4525.
