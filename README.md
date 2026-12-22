@@ -6,7 +6,14 @@ Unofficial Windows rewrite inspired by [Web Immortal Guards](https://github.com/
 
 Run the Windows x64 setup from Releases. It installs for your Windows user and adds a Start menu shortcut and an uninstall entry. Close any running portable copy before starting the installed app so it can use port 4525.
 
-The program listens at `127.0.0.1:4525`. Set your browser's HTTP proxy for HTTPS or add an HTTP server in v2rayN with this address and port. Leave proxy TLS and authentication off. The proxy accepts HTTP CONNECT to destination port 443. Websites still see your public IP. DNS queries go to Google Public DNS over HTTPS with Cloudflare as a fallback.
+Start the app and right-click its icon in the Windows system tray (look under the overflow arrow if needed).
+
+- **Start proxy** or **Stop proxy** controls the local listener. **Exit** closes the app.
+- **Set port** changes the local listener port and saves it for the next launch.
+- **Copy v2rayN config** copies a v2rayN HTTP share link. In v2rayN, press Ctrl+V to import it and select the imported profile. Copy and import again after changing the port, or edit the existing profile.
+- **Copy HTTP proxy URL** copies the address for other clients. For manual entry, use an HTTP proxy at `127.0.0.1` and the configured port. Leave proxy TLS and authentication off.
+
+The proxy accepts HTTP CONNECT to destination port 443. Websites still see your public IP. DNS queries go to Google Public DNS over HTTPS with Cloudflare as a fallback.
 
 ## Build
 

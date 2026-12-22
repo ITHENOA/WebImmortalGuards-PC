@@ -1,197 +1,223 @@
-using System.Net;
 using System.Net.Sockets;
-using System.Text;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
-var proxyPort = args.Length == 1 && int.TryParse(args[0], out var port) && port is > 0 and <= 65535 ? port : 4525;
-using var resolver = new HttpClient(new SocketsHttpHandler
+internal static class Program
 {
-    UseProxy = false,
-    AllowAutoRedirect = false
-});
-resolver.DefaultRequestHeaders.Accept.ParseAdd("application/dns-json");
-
-using var listener = new TcpListener(IPAddress.Loopback, proxyPort);
-try
-{
-    listener.Start();
-}
-catch (SocketException error)
-{
-    Console.Error.WriteLine($"Could not start the proxy: {error.Message}");
-    return 1;
-}
-
-Console.WriteLine($"HTTP proxy: 127.0.0.1:{proxyPort}");
-Console.WriteLine("Configure your browser to use this proxy for HTTPS. Press Ctrl+C to stop.");
-using var connectionSlots = new SemaphoreSlim(64);
-while (true)
-{
-    await connectionSlots.WaitAsync();
-    var client = await listener.AcceptTcpClientAsync();
-    _ = HandleClientAsync(client);
-}
-
-async Task HandleClientAsync(TcpClient client)
-{
-    using (client)
+    [STAThread]
+    private static void Main(string[] args)
     {
-        try
+        using var instance = new Mutex(true, @"Local\WebImmortalGuards-PC", out var isFirstInstance);
+        if (!isFirstInstance)
         {
-            await TunnelAsync(client.GetStream());
+            MessageBox.Show("Web Immortal Guards PC is already in the system tray.", TrayApp.Title);
+            return;
         }
-        catch (Exception error) when (error is IOException or SocketException or OperationCanceledException)
-        {
-            Console.Error.WriteLine($"Connection closed: {error.Message}");
-        }
-        finally
-        {
-            connectionSlots.Release();
-        }
+
+        ApplicationConfiguration.Initialize();
+        var startupPort = args.Length == 1 && int.TryParse(args[0], out var port) && port is >= 1 and <= 65535
+            ? (int?)port
+            : null;
+        using var app = new TrayApp(startupPort);
+        Application.Run(app);
     }
 }
 
-async Task TunnelAsync(NetworkStream client)
+internal sealed class TrayApp : ApplicationContext
 {
-    using var handshake = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-    var token = handshake.Token;
-    var buffer = new byte[8192];
-    var received = 0;
-    var headerEnd = -1;
-    while (headerEnd < 0 && received < buffer.Length)
+    internal const string Title = "Web Immortal Guards PC";
+    private const int DefaultPort = 4525;
+    private const string Address = "127.0.0.1";
+
+    private readonly string settingsPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "WebImmortalGuards-PC", "port.txt");
+
+    private readonly NotifyIcon icon;
+    private readonly Icon? appIcon;
+    private readonly ContextMenuStrip menu = new();
+    private readonly ToolStripMenuItem status = new() { Enabled = false };
+    private readonly ToolStripMenuItem toggle = new();
+    private ProxyServer? proxy;
+    private int port;
+
+    public TrayApp(int? startupPort)
     {
-        var count = await client.ReadAsync(buffer.AsMemory(received), token);
-        if (count == 0)
+        port = startupPort ?? LoadPort();
+        toggle.Click += (_, _) => ToggleProxy();
+        menu.Items.AddRange([
+            status, toggle,
+            new ToolStripMenuItem("Set port…", null, (_, _) => ShowPortDialog()),
+            new ToolStripSeparator(),
+            new ToolStripMenuItem("Copy v2rayN config", null, (_, _) => CopyV2rayN()),
+            new ToolStripMenuItem("Copy HTTP proxy URL", null, (_, _) =>
+                Copy($"http://{Address}:{port}", "HTTP proxy address copied.")),
+            new ToolStripSeparator(),
+            new ToolStripMenuItem("Exit", null, (_, _) => ExitThread())
+        ]);
+
+        appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        icon = new NotifyIcon { Icon = appIcon ?? SystemIcons.Application, ContextMenuStrip = menu, Visible = true };
+        icon.MouseDoubleClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left)
+                ShowPortDialog();
+        };
+        ToggleProxy();
+    }
+
+    private int LoadPort()
+    {
+        try
+        {
+            return int.TryParse(File.ReadAllText(settingsPath), out var saved) && saved is >= 1 and <= 65535
+                ? saved : DefaultPort;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return DefaultPort;
+        }
+    }
+
+    private void ToggleProxy()
+    {
+        if (proxy is not null)
+        {
+            proxy.Dispose();
+            proxy = null;
+        }
+        else
+        {
+            try
+            {
+                proxy = new ProxyServer(port);
+            }
+            catch (SocketException)
+            {
+                icon.ShowBalloonTip(4000, Title, $"Could not open port {port}. Choose another port or close the other proxy.", ToolTipIcon.Warning);
+            }
+        }
+        UpdateStatus();
+    }
+
+    private void UpdateStatus()
+    {
+        var state = proxy is null ? "Stopped" : "Running";
+        status.Text = $"{state}   {Address}:{port}";
+        toggle.Text = proxy is null ? "Start proxy" : "Stop proxy";
+        icon.Text = $"{Title} · {status.Text}";
+    }
+
+    private void ShowPortDialog()
+    {
+        using var dialog = new Form
+        {
+            Text = "Proxy port",
+            ClientSize = new Size(304, 106),
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterScreen,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            ShowInTaskbar = false,
+            TopMost = true,
+            AutoScaleMode = AutoScaleMode.Dpi,
+        };
+        var label = new Label { Text = "Local HTTP proxy port", Location = new Point(12, 17), AutoSize = true };
+        var input = new NumericUpDown
+        {
+            Name = "ProxyPort", Minimum = 1, Maximum = 65535, Value = port,
+            Location = new Point(181, 14), Width = 108, ThousandsSeparator = false
+        };
+        var save = new Button { Text = "Save", Location = new Point(128, 62), Width = 77 };
+        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(213, 62), Width = 77 };
+        save.Click += (_, _) =>
+        {
+            try
+            {
+                ChangePort((int)input.Value);
+                dialog.DialogResult = DialogResult.OK;
+            }
+            catch (SocketException)
+            {
+                MessageBox.Show(dialog, $"Port {input.Value} is unavailable. Choose a different port.", Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                MessageBox.Show(dialog, $"Could not save the port. {error.Message}", Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        };
+        dialog.Controls.AddRange([label, input, save, cancel]);
+        dialog.AcceptButton = save;
+        dialog.CancelButton = cancel;
+        dialog.ActiveControl = input;
+        dialog.Shown += (_, _) => input.Select(0, input.Text.Length);
+        dialog.ShowDialog();
+    }
+
+    private void ChangePort(int newPort)
+    {
+        if (newPort == port)
             return;
 
-        var searchStart = Math.Max(0, received - 3);
-        received += count;
-        var position = buffer.AsSpan(searchStart, received - searchStart).IndexOf("\r\n\r\n"u8);
-        if (position >= 0)
-            headerEnd = searchStart + position + 4;
-    }
-
-    if (headerEnd < 0)
-    {
-        await ReplyAsync(client, "431 Request Header Fields Too Large", token);
-        return;
-    }
-
-    var lineEnd = buffer.AsSpan(0, headerEnd).IndexOf("\r\n"u8);
-    var parts = Encoding.ASCII.GetString(buffer, 0, lineEnd).Split(' ');
-    if (parts.Length != 3 || parts[0] != "CONNECT" || !parts[1].EndsWith(":443", StringComparison.Ordinal))
-    {
-        await ReplyAsync(client, "405 Method Not Allowed", token);
-        return;
-    }
-
-    var host = parts[1][..^4].Trim('[', ']');
-    if (Uri.CheckHostName(host) == UriHostNameType.Unknown)
-    {
-        await ReplyAsync(client, "400 Bad Request", token);
-        return;
-    }
-
-    using var backend = new TcpClient { NoDelay = true };
-    try
-    {
-        var addresses = await ResolveAsync(host, token);
-        await backend.ConnectAsync(addresses, 443, token);
-    }
-    catch (Exception error) when (error is HttpRequestException or JsonException or SocketException or IOException or OperationCanceledException)
-    {
-        Console.Error.WriteLine($"Upstream connection failed: {error.Message}");
-        await ReplyAsync(client, "502 Bad Gateway", CancellationToken.None);
-        return;
-    }
-
-    await client.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), token);
-    using var server = backend.GetStream();
-    handshake.CancelAfter(TimeSpan.FromSeconds(15));
-    var initialData = buffer.AsMemory(headerEnd, received - headerEnd);
-    if (initialData.IsEmpty)
-        initialData = buffer.AsMemory(0, await client.ReadAsync(buffer, token));
-    if (initialData.IsEmpty)
-        return;
-
-    await SendFirstFlightAsync(server, initialData, token);
-    using var relay = new CancellationTokenSource();
-    var upload = client.CopyToAsync(server, relay.Token);
-    var download = server.CopyToAsync(client, relay.Token);
-    await Task.WhenAny(upload, download);
-    await relay.CancelAsync();
-    try
-    {
-        await Task.WhenAll(upload, download);
-    }
-    catch (OperationCanceledException) when (relay.IsCancellationRequested)
-    {
-        // The other side closed the tunnel.
-    }
-}
-
-async Task<IPAddress[]> ResolveAsync(string host, CancellationToken token)
-{
-    if (IPAddress.TryParse(host, out var literal))
-        return [literal];
-
-    var query = $"name={Uri.EscapeDataString(host)}&type=A";
-    JsonDocument answerJson;
-    using (var primaryTimeout = CancellationTokenSource.CreateLinkedTokenSource(token))
-    {
-        primaryTimeout.CancelAfter(TimeSpan.FromSeconds(3));
+        var replacement = proxy is null ? null : new ProxyServer(newPort);
         try
         {
-            answerJson = await QueryDnsAsync($"https://8.8.8.8/resolve?{query}", primaryTimeout.Token);
+            Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
+            var pending = settingsPath + ".tmp";
+            File.WriteAllText(pending, newPort.ToString());
+            File.Move(pending, settingsPath, overwrite: true);
         }
-        catch (Exception error) when (error is HttpRequestException or JsonException or OperationCanceledException)
+        catch
         {
-            answerJson = await QueryDnsAsync($"https://1.1.1.1/dns-query?{query}", token);
+            replacement?.Dispose();
+            throw;
         }
+
+        proxy?.Dispose();
+        proxy = replacement;
+        port = newPort;
+        UpdateStatus();
     }
-    using var json = answerJson;
-    var addresses = new List<IPAddress>();
-    if (json.RootElement.TryGetProperty("Answer", out var answers) && answers.ValueKind == JsonValueKind.Array)
+
+    private void CopyV2rayN()
     {
-        foreach (var answer in answers.EnumerateArray())
+        var json = JsonSerializer.SerializeToUtf8Bytes(new
         {
-            if (answer.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.Number &&
-                type.TryGetInt32(out var recordType) && recordType == 1 &&
-                answer.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.String &&
-                IPAddress.TryParse(data.GetString(), out var address) && address.AddressFamily == AddressFamily.InterNetwork)
-                addresses.Add(address);
+            ConfigType = 10,
+            ConfigVersion = 4,
+            Remarks = $"{Title} ({port})",
+            Address,
+            Port = port
+        });
+        var payload = Convert.ToBase64String(json).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        Copy($"v2rayn://http/{payload}", "Copied. Press Ctrl+V in v2rayN to import.");
+    }
+
+    private void Copy(string value, string confirmation)
+    {
+        try
+        {
+            Clipboard.SetText(value);
+            icon.ShowBalloonTip(2500, Title, confirmation, ToolTipIcon.Info);
+        }
+        catch (ExternalException)
+        {
+            icon.ShowBalloonTip(3500, Title, "Clipboard is busy. Try copying again.", ToolTipIcon.Warning);
         }
     }
 
-    if (addresses.Count == 0)
-        throw new IOException("DNS resolver returned no IPv4 addresses.");
-
-    return [.. addresses];
-}
-
-async Task<JsonDocument> QueryDnsAsync(string uri, CancellationToken token)
-{
-    using var response = await resolver.GetAsync(uri, token);
-    response.EnsureSuccessStatusCode();
-    return JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token));
-}
-
-static async Task SendFirstFlightAsync(NetworkStream server, ReadOnlyMemory<byte> data, CancellationToken token)
-{
-    var segmentSize = Math.Max(1, (data.Length + 7) / 8);
-    while (data.Length > segmentSize)
+    protected override void Dispose(bool disposing)
     {
-        await server.WriteAsync(data[..segmentSize], token);
-        data = data[segmentSize..];
-        await Task.Delay(1, token);
+        if (disposing)
+        {
+            proxy?.Dispose();
+            icon.Dispose();
+            appIcon?.Dispose();
+            menu.Dispose();
+        }
+        base.Dispose(disposing);
     }
-    await server.WriteAsync(data, token);
 }
-
-static Task ReplyAsync(NetworkStream client, string status, CancellationToken token) =>
-    client.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"), token).AsTask();
-
-
 
 
 
