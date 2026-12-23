@@ -6,7 +6,7 @@ The PC icon adapts the original Android launcher artwork by Mahdi Safarmohammadl
 
 ## Install and use
 
-Run the Windows x64 setup from Releases. It installs for your Windows user and adds a Start menu shortcut and an uninstall entry. Close any running portable copy before starting the installed app so it can use port 4525.
+Run the Windows x64 setup from Releases. The small installer requires the [Microsoft .NET 8 Desktop Runtime (Windows x64)](https://dotnet.microsoft.com/download/dotnet/8.0#windowsdesktop-8.0) and offers to open its download page when missing. A portable ZIP is also available for systems that already have that runtime. Setup installs for your Windows user and adds a Start menu shortcut and an uninstall entry. Close any running portable copy before starting the installed app so it can use port 4525.
 
 Start the app and right-click its icon in the Windows system tray (look under the overflow arrow if needed).
 
@@ -22,6 +22,6 @@ The proxy accepts HTTP CONNECT to destination port 443. Websites still see your 
 On Windows x64 with the .NET 8 SDK and Inno Setup 6.7 or later, run:
 
 ```powershell
-dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -o payload
+dotnet publish -c Release -r win-x64 --self-contained false -p:DebugType=None -o payload
 ISCC.exe Setup.iss
 ```
