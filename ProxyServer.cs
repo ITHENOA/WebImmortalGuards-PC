@@ -1,11 +1,12 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
-using System.Text.Json;
+using System.Runtime.InteropServices;
 
 internal sealed class ProxyServer : IDisposable
 {
-    private static readonly HttpClient Resolver = CreateResolver();
+    private readonly MobileDns resolver;
+    private readonly SemaphoreSlim lookupSlots = new(32);
     private readonly TcpListener listener;
     private readonly CancellationTokenSource stopping = new();
     private readonly Task workers;
@@ -24,6 +25,7 @@ internal sealed class ProxyServer : IDisposable
             throw;
         }
 
+        resolver = new MobileDns(port);
         workers = Task.Run(() => Task.WhenAll(Enumerable.Range(0, 64).Select(_ => ServeAsync())));
     }
 
@@ -31,7 +33,12 @@ internal sealed class ProxyServer : IDisposable
     {
         stopping.Cancel();
         listener.Stop();
-        _ = workers.ContinueWith(_ => stopping.Dispose(), TaskScheduler.Default);
+        _ = workers.ContinueWith(_ =>
+        {
+            resolver.Dispose();
+            lookupSlots.Dispose();
+            stopping.Dispose();
+        }, TaskScheduler.Default);
     }
 
     private async Task ServeAsync()
@@ -52,17 +59,10 @@ internal sealed class ProxyServer : IDisposable
         }
     }
 
-    private static HttpClient CreateResolver()
-    {
-        var client = new HttpClient(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false });
-        client.DefaultRequestHeaders.Accept.ParseAdd("application/dns-json");
-        return client;
-    }
-
-    private static async Task TunnelAsync(NetworkStream client, CancellationToken stopping)
+    private async Task TunnelAsync(NetworkStream client, CancellationToken stopping)
     {
         using var handshake = CancellationTokenSource.CreateLinkedTokenSource(stopping);
-        handshake.CancelAfter(TimeSpan.FromSeconds(15));
+        handshake.CancelAfter(TimeSpan.FromSeconds(21));
         var token = handshake.Token;
         var buffer = new byte[8192];
         var received = 0;
@@ -101,23 +101,37 @@ internal sealed class ProxyServer : IDisposable
             return;
         }
 
+        var needsLookup = !IPAddress.TryParse(host, out _) &&
+            !host.TrimEnd('.').Equals(MobileDns.Host, StringComparison.OrdinalIgnoreCase);
+        if (needsLookup && !lookupSlots.Wait(0))
+        {
+            await ReplyAsync(client, "503 Service Unavailable", token);
+            return;
+        }
+
         using var backend = new TcpClient { NoDelay = true };
         try
         {
-            var addresses = await ResolveAsync(host, token);
-            await backend.ConnectAsync(addresses, 443, token);
+            var address = await resolver.ResolveAsync(host, token);
+            await backend.ConnectAsync(address, 443, token);
         }
-        catch (Exception error) when (error is HttpRequestException or JsonException or SocketException or IOException or OperationCanceledException)
+        catch (Exception error) when (error is HttpRequestException or SocketException or IOException or OperationCanceledException)
         {
             stopping.ThrowIfCancellationRequested();
             await ReplyAsync(client, "502 Bad Gateway", CancellationToken.None);
             return;
         }
+        finally
+        {
+            if (needsLookup)
+                lookupSlots.Release();
+        }
 
         await client.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), token);
         using var server = backend.GetStream();
-        handshake.CancelAfter(TimeSpan.FromSeconds(15));
+        handshake.CancelAfter(TimeSpan.FromSeconds(21));
         var initialData = buffer.AsMemory(headerEnd, received - headerEnd);
+        await Task.Delay(100, token);
         if (initialData.IsEmpty)
             initialData = buffer.AsMemory(0, await client.ReadAsync(buffer, token));
         if (initialData.IsEmpty)
@@ -139,63 +153,39 @@ internal sealed class ProxyServer : IDisposable
         }
     }
 
-    private static async Task<IPAddress[]> ResolveAsync(string host, CancellationToken token)
-    {
-        if (IPAddress.TryParse(host, out var literal))
-            return [literal];
-
-        var query = $"name={Uri.EscapeDataString(host)}&type=A";
-        JsonDocument answerJson;
-        using (var primaryTimeout = CancellationTokenSource.CreateLinkedTokenSource(token))
-        {
-            primaryTimeout.CancelAfter(TimeSpan.FromSeconds(3));
-            try
-            {
-                answerJson = await QueryDnsAsync($"https://8.8.8.8/resolve?{query}", primaryTimeout.Token);
-            }
-            catch (Exception error) when (error is HttpRequestException or JsonException or OperationCanceledException)
-            {
-                answerJson = await QueryDnsAsync($"https://1.1.1.1/dns-query?{query}", token);
-            }
-        }
-        using var json = answerJson;
-        var addresses = new List<IPAddress>();
-        if (json.RootElement.TryGetProperty("Answer", out var answers) && answers.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var answer in answers.EnumerateArray())
-            {
-                if (answer.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.Number &&
-                    type.TryGetInt32(out var recordType) && recordType == 1 &&
-                    answer.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.String &&
-                    IPAddress.TryParse(data.GetString(), out var address) && address.AddressFamily == AddressFamily.InterNetwork)
-                    addresses.Add(address);
-            }
-        }
-
-        if (addresses.Count == 0)
-            throw new IOException("DNS resolver returned no IPv4 addresses.");
-
-        return [.. addresses];
-    }
-
-    private static async Task<JsonDocument> QueryDnsAsync(string uri, CancellationToken token)
-    {
-        using var response = await Resolver.GetAsync(uri, token);
-        response.EnsureSuccessStatusCode();
-        return JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token));
-    }
-
     private static async Task SendFirstFlightAsync(NetworkStream server, ReadOnlyMemory<byte> data, CancellationToken token)
     {
-        var segmentSize = Math.Max(1, (data.Length + 7) / 8);
-        while (data.Length > segmentSize)
+        var count = Math.Min(299, Math.Max(0, data.Length - 2));
+        var candidates = Enumerable.Range(1, Math.Max(0, data.Length - 2)).ToArray();
+        Random.Shared.Shuffle(candidates.AsSpan());
+        Array.Sort(candidates, 0, count);
+
+        // Windows otherwise rounds the Android app's 1 ms interval to the default timer tick.
+        var preciseTimer = timeBeginPeriod(1) == 0;
+        try
         {
-            await server.WriteAsync(data[..segmentSize], token);
-            data = data[segmentSize..];
-            await Task.Delay(1, token);
+            var start = 0;
+            for (var index = 0; index < count; index++)
+            {
+                var boundary = candidates[index];
+                await server.WriteAsync(data[start..boundary], token);
+                start = boundary;
+                await Task.Delay(1, token);
+            }
+            await server.WriteAsync(data[start..], token);
         }
-        await server.WriteAsync(data, token);
+        finally
+        {
+            if (preciseTimer)
+                timeEndPeriod(1);
+        }
     }
+
+    [DllImport("winmm.dll")]
+    private static extern uint timeBeginPeriod(uint period);
+
+    [DllImport("winmm.dll")]
+    private static extern uint timeEndPeriod(uint period);
 
     private static Task ReplyAsync(NetworkStream client, string status, CancellationToken token) =>
         client.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"), token).AsTask();
