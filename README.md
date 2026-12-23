@@ -4,6 +4,8 @@ Unofficial Windows rewrite inspired by [Web Immortal Guards](https://github.com/
 
 The PC icon adapts the original Android launcher artwork by Mahdi Safarmohammadloo. See [the upstream notice](UPSTREAM-NOTICE.txt) for the artwork source and original MIT license.
 
+[Illustrated setup guide](docs/guide.md) · [راهنمای تصویری فارسی](docs/guide-fa.md)
+
 ## Install and use
 
 Run the Windows x64 setup from Releases. The small installer requires the [Microsoft .NET 8 Desktop Runtime (Windows x64)](https://dotnet.microsoft.com/download/dotnet/8.0#windowsdesktop-8.0) and offers to open its download page when missing. A portable ZIP is also available for systems that already have that runtime. Setup installs for your Windows user and adds a Start menu shortcut and an uninstall entry. Close any running portable copy before starting the installed app so it can use port 4525.
