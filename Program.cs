@@ -50,6 +50,9 @@ internal sealed class TrayApp : ApplicationContext
             new ToolStripMenuItem("Set port…", null, (_, _) => ShowPortDialog()),
             new ToolStripSeparator(),
             new ToolStripMenuItem("Copy v2rayN config", null, (_, _) => CopyV2rayN()),
+            new ToolStripMenuItem("Copy Xray outbound JSON", null, (_, _) =>
+                Copy(JsonSerializer.Serialize(XrayOutbound()), "Copied. Import the JSON from the clipboard in v2rayN.")),
+            new ToolStripMenuItem("Save Xray config…", null, (_, _) => SaveXrayConfig()),
             new ToolStripMenuItem("Copy HTTP proxy URL", null, (_, _) =>
                 Copy($"http://{Address}:{port}", "HTTP proxy address copied.")),
             new ToolStripSeparator(),
@@ -193,6 +196,39 @@ internal sealed class TrayApp : ApplicationContext
         Copy($"v2rayn://http/{payload}", "Copied. Press Ctrl+V in v2rayN to import.");
     }
 
+    private object XrayOutbound() => new
+    {
+        tag = $"Immortal-PC-{port}",
+        protocol = "http",
+        settings = new { servers = new[] { new { address = Address, port } } }
+    };
+
+    private void SaveXrayConfig()
+    {
+        using var dialog = new SaveFileDialog
+        {
+            FileName = $"Immortal-PC-{port}.json",
+            Filter = "Xray configuration (*.json)|*.json"
+        };
+        if (dialog.ShowDialog() != DialogResult.OK)
+            return;
+
+        var config = new
+        {
+            remarks = $"{Title} ({port})",
+            inbounds = new[] { new { listen = Address, port = port == 10808 ? 10809 : 10808, protocol = "http" } },
+            outbounds = new[] { XrayOutbound() }
+        };
+        try
+        {
+            File.WriteAllText(dialog.FileName, JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show($"Could not save the Xray config. {error.Message}", Title);
+        }
+    }
+
     private void Copy(string value, string confirmation)
     {
         try
@@ -218,6 +254,3 @@ internal sealed class TrayApp : ApplicationContext
         base.Dispose(disposing);
     }
 }
-
-
-

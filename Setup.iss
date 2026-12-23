@@ -4,14 +4,14 @@
 [Setup]
 AppId=WebImmortalGuards-PC
 AppName=Web Immortal Guards PC
-AppVersion=0.3.1
+AppVersion=0.3.2
 DefaultDirName={localappdata}\Programs\WebImmortalGuards-PC
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 DisableProgramGroupPage=yes
-OutputBaseFilename=WebImmortalGuards-PC-Setup-v0.3.1-win-x64
+OutputBaseFilename=WebImmortalGuards-PC-Setup-v0.3.2-win-x64
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

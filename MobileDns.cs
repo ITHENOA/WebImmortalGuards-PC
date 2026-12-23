@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 
 internal sealed class MobileDns(int proxyPort) : IDisposable
@@ -9,7 +10,7 @@ internal sealed class MobileDns(int proxyPort) : IDisposable
     internal const string Host = "sky.rethinkdns.com";
     internal static readonly IPAddress Bootstrap = IPAddress.Parse("172.67.162.27");
 
-    private readonly ConcurrentDictionary<string, (IPAddress Address, long Expires)> cache =
+    private readonly ConcurrentDictionary<string, (IPAddress Address, long Expires, bool Direct)> cache =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HttpClient client = new(new SocketsHttpHandler
     {
@@ -17,15 +18,60 @@ internal sealed class MobileDns(int proxyPort) : IDisposable
         AllowAutoRedirect = false,
     });
 
-    internal async Task<IPAddress> ResolveAsync(string host, CancellationToken token)
+    private readonly HttpClient direct = new(new SocketsHttpHandler
+    {
+        UseProxy = false,
+        AllowAutoRedirect = false,
+        ConnectCallback = async (_, token) =>
+        {
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                await socket.ConnectAsync(Bootstrap, 443, token);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+    });
+
+    internal async Task<(IPAddress Address, bool Direct)> ResolveAsync(string host, CancellationToken token)
     {
         if (IPAddress.TryParse(host, out var address))
-            return address;
+            return (address, false);
         if (host.TrimEnd('.').Equals(Host, StringComparison.OrdinalIgnoreCase))
-            return Bootstrap;
+            return (Bootstrap, false);
         if (cache.TryGetValue(host, out var cached) && cached.Expires > Environment.TickCount64)
-            return cached.Address;
+            return (cached.Address, cached.Direct);
 
+        (IPAddress Address, uint Ttl) answer;
+        var usedDirect = false;
+        try
+        {
+            using var firstAttempt = CancellationTokenSource.CreateLinkedTokenSource(token);
+            firstAttempt.CancelAfter(TimeSpan.FromSeconds(4));
+            answer = await QueryAsync(client, host, firstAttempt.Token);
+        }
+        catch (Exception error) when (!token.IsCancellationRequested &&
+            (error is OperationCanceledException ||
+             error is HttpRequestException httpError &&
+             (httpError.StatusCode is null || (int)httpError.StatusCode >= 500)))
+        {
+            answer = await QueryAsync(direct, host, token);
+            usedDirect = true;
+        }
+
+        if (cache.Count >= 1024)
+            cache.Clear();
+        cache[host] = (answer.Address, Environment.TickCount64 + answer.Ttl * 1000L, usedDirect);
+        return (answer.Address, usedDirect);
+    }
+
+    private static async Task<(IPAddress Address, uint Ttl)> QueryAsync(HttpClient client, string host, CancellationToken token)
+    {
         var query = BuildQuery(host);
         var encoded = Convert.ToBase64String(query).TrimEnd('=').Replace('+', '-').Replace('/', '_');
         using var request = new HttpRequestMessage(HttpMethod.Get,
@@ -37,11 +83,7 @@ internal sealed class MobileDns(int proxyPort) : IDisposable
             throw new IOException("Unexpected RethinkDNS response type.");
 
         var responseBytes = await response.Content.ReadAsByteArrayAsync(token);
-        var answer = ReadAnswer(responseBytes, BinaryPrimitives.ReadUInt16BigEndian(query));
-        if (cache.Count >= 1024)
-            cache.Clear();
-        cache[host] = (answer.Address, Environment.TickCount64 + answer.Ttl * 1000L);
-        return answer.Address;
+        return ReadAnswer(responseBytes, BinaryPrimitives.ReadUInt16BigEndian(query));
     }
 
     private static byte[] BuildQuery(string host)
@@ -116,5 +158,9 @@ internal sealed class MobileDns(int proxyPort) : IDisposable
         throw new IOException("Invalid DNS record name.");
     }
 
-    public void Dispose() => client.Dispose();
+    public void Dispose()
+    {
+        client.Dispose();
+        direct.Dispose();
+    }
 }

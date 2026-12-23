@@ -110,15 +110,19 @@ internal sealed class ProxyServer : IDisposable
         }
 
         using var backend = new TcpClient { NoDelay = true };
+        var proxyError = "dns_error";
+        var shortFlight = false;
         try
         {
-            var address = await resolver.ResolveAsync(host, token);
-            await backend.ConnectAsync(address, 443, token);
+            var route = await resolver.ResolveAsync(host, token);
+            shortFlight = route.Direct;
+            proxyError = "destination_unreachable";
+            await backend.ConnectAsync(route.Address, 443, token);
         }
         catch (Exception error) when (error is HttpRequestException or SocketException or IOException or OperationCanceledException)
         {
             stopping.ThrowIfCancellationRequested();
-            await ReplyAsync(client, "502 Bad Gateway", CancellationToken.None);
+            await ReplyAsync(client, "502 Bad Gateway", CancellationToken.None, proxyError);
             return;
         }
         finally
@@ -137,7 +141,7 @@ internal sealed class ProxyServer : IDisposable
         if (initialData.IsEmpty)
             return;
 
-        await SendFirstFlightAsync(server, initialData, token);
+        await SendFirstFlightAsync(server, initialData, shortFlight, token);
         using var relay = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         var upload = client.CopyToAsync(server, relay.Token);
         var download = server.CopyToAsync(client, relay.Token);
@@ -153,8 +157,21 @@ internal sealed class ProxyServer : IDisposable
         }
     }
 
-    private static async Task SendFirstFlightAsync(NetworkStream server, ReadOnlyMemory<byte> data, CancellationToken token)
+    private static async Task SendFirstFlightAsync(NetworkStream server, ReadOnlyMemory<byte> data, bool shortFlight, CancellationToken token)
     {
+        if (shortFlight)
+        {
+            var size = Math.Max(1, (data.Length + 7) / 8);
+            while (data.Length > size)
+            {
+                await server.WriteAsync(data[..size], token);
+                data = data[size..];
+                await Task.Delay(1, token);
+            }
+            await server.WriteAsync(data, token);
+            return;
+        }
+
         var count = Math.Min(299, Math.Max(0, data.Length - 2));
         var candidates = Enumerable.Range(1, Math.Max(0, data.Length - 2)).ToArray();
         Random.Shared.Shuffle(candidates.AsSpan());
@@ -187,6 +204,6 @@ internal sealed class ProxyServer : IDisposable
     [DllImport("winmm.dll")]
     private static extern uint timeEndPeriod(uint period);
 
-    private static Task ReplyAsync(NetworkStream client, string status, CancellationToken token) =>
-        client.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"), token).AsTask();
+    private static Task ReplyAsync(NetworkStream client, string status, CancellationToken token, string? proxyError = null) =>
+        client.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\n{(proxyError is null ? "" : $"Proxy-Status: Immortal-PC; error={proxyError}\r\n")}Connection: close\r\nContent-Length: 0\r\n\r\n"), token).AsTask();
 }
